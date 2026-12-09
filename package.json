@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "PLATEAU LOD2 建築物モデルの最小ビューア（three.js + 3d-tiles-renderer）",
+  "description": "PLATEAU LOD2 建築物モデルの最小ビューア（MapLibre GL JS + three.js + 3d-tiles-renderer）",
   "scripts": {
     "dev": "vite",
     "dev:lan": "vite --host",
@@ -12,6 +12,7 @@
   },
   "dependencies": {
     "3d-tiles-renderer": "0.5.4",
+    "maplibre-gl": "6.21.0",
     "three": "0.187.0"
   },
   "devDependencies": {

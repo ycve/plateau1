@@ -1,11 +1,17 @@
 // PLATEAU LOD2 建築物モデルの最小ビューア
-// 構成: three.js (WebGLRenderer) + 3d-tiles-renderer。軽さに効く設定と、その効果を測るための計測表示だけを入れている。
+// 構成: MapLibre GL JS（地図・ラベル・視点操作）を土台にし、その上に three.js + 3d-tiles-renderer の建物を重ねる。
+// 軽さに効く設定と、その効果を測るための計測表示だけを入れている。
 import * as THREE from 'three';
-import { MapControls } from 'three/addons/controls/MapControls.js';
+import { Map as MapLibreMap, NavigationControl, LngLat, setWorkerUrl } from 'maplibre-gl';
+import mapWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url';
+import 'maplibre-gl/dist/maplibre-gl.css';
 import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
 import { KTX2Loader } from 'three/addons/loaders/KTX2Loader.js';
 import { TilesRenderer, B3DMLoader, MemoryUtils, WGS84_ELLIPSOID } from '3d-tiles-renderer';
 import { GLTFExtensionsPlugin, UnloadTilesPlugin, UpdateOnChangePlugin } from '3d-tiles-renderer/plugins';
+import { adjustStyle, BUILDINGS_LAYER_ID, EMPTY_STYLE, SKY_COLOR } from './map-style.js';
+
+setWorkerUrl( mapWorkerUrl ); // 地図タイルの解析を行うワーカー
 
 // ---------------------------------------------------------------------------
 // 設定（すべて URL パラメータで上書きできる。README の表を参照）
@@ -26,6 +32,9 @@ const cfg = {
 	lod: q.get( 'lod' ) ?? 'lod2', // lod1 / lod2 / maxlod2 ...
 	year: q.get( 'year' ) ?? '2025', // 西暦4桁 or latest
 	texture: q.get( 'tex' ) !== '0', // 0 でテクスチャなし版（notexture）
+	mapStyle: q.get( 'mapstyle' ) ?? 'https://tiles.openfreemap.org/styles/liberty', // 地図のスタイル（MapLibre 用の JSON の URL）。none で地図なし
+	labels: q.get( 'labels' ) !== '0', // 0 で地図のラベルを出さない
+	flat: q.get( 'flat' ) !== '0', // 建物を地図の面に揃える（地形の起伏を無視する）。0 で元の高さのまま
 	errorTarget: num( 'err', coarse ? 24 : 16 ), // 画面上の許容誤差(px)。大きいほど粗く・軽い
 	autoDetail: q.get( 'auto' ) !== '0', // メモリ予算に収まらないとき、テクスチャ解像度→詳細度(err)の順に自動で落とす
 	cacheMB: num( 'cache', coarse ? 160 : 1536 ), // タイルのメモリ予算(MB)。全タイルセットで共有
@@ -37,7 +46,6 @@ const cfg = {
 	unloadDelay: num( 'unload', 2000 ), // 非表示タイルの GPU データを解放するまでの猶予(ms)
 	lambert: q.get( 'mat' ) !== 'standard', // PBR マテリアルを軽い Lambert に差し替える
 	antialias: q.has( 'aa' ) ? q.get( 'aa' ) !== '0' : ! coarse,
-	ground: q.get( 'ground' ) !== '0',
 	benchSeconds: num( 'bench', 10 ),
 };
 
@@ -50,80 +58,197 @@ const sources = cfg.urls.length > 0
 	? cfg.urls.map( ( url, i ) => ( { name: `URL${ i + 1 }`, url } ) )
 	: cfg.wards.map( code => ( { name: WARD_NAMES[ code ] ?? code, url: specUrl( code ) } ) );
 
-// ---------------------------------------------------------------------------
-// レンダラー・シーン・カメラ
-// ---------------------------------------------------------------------------
 const MB = 1024 * 1024;
-const BG = 0xdfe6ee;
-const UP = new THREE.Vector3( 0, 1, 0 );
-
-const canvas = document.getElementById( 'view' );
+// メモリ予算（設定値）。タイルキャッシュの上限（lruCache.maxBytesSize）は通常これと同じ。
+// 最も粗いタイルすら入らないときだけ、自動調整が一時的にキャッシュの上限を広げる（adjustQuality）
+const budgetBytes = () => cfg.cacheMB * MB;
+const DEG = Math.PI / 180;
 const hudEl = document.getElementById( 'hud' );
 const barEl = document.getElementById( 'bar' );
+const state = { lodColors: false, labels: true, lastError: '', notice: '' };
 
-const renderer = new THREE.WebGLRenderer( { canvas, antialias: cfg.antialias, powerPreference: 'high-performance' } );
-renderer.setPixelRatio( Math.min( window.devicePixelRatio, cfg.pixelRatio ) );
-renderer.setSize( window.innerWidth, window.innerHeight );
-renderer.setClearColor( BG );
+// ---------------------------------------------------------------------------
+// 地図（MapLibre GL JS）
+// 地面の地図・ラベル・視点操作は地図エンジンに任せる。建物は「カスタムレイヤー」として同じ画面に描き込む。
+// ---------------------------------------------------------------------------
+const PLATEAU_CREDIT = '出典：国土交通省 Project PLATEAU';
+const INITIAL_VIEW = { center: [ 139.7565, 35.6871 ], zoom: 15.35, pitch: 58, bearing: 0 }; // 最初のタイルセットが読めたら、その中心へ移る
+const startedWithHash = location.hash.length > 1; // URL の # 以降に視点が入っていれば、それを優先する
+
+let styleReady = false;
+let insertBefore = null; // 建物レイヤーを差し込む位置（このレイヤーの直前）
+const map = new MapLibreMap( {
+	container: 'map',
+	style: cfg.mapStyle === 'none' ? EMPTY_STYLE : cfg.mapStyle,
+	...INITIAL_VIEW,
+	maxPitch: 85,
+	hash: true, // 視点（ズーム/緯度/経度/方位/傾き）を URL の # 以降に反映する
+	pixelRatio: Math.min( window.devicePixelRatio, cfg.pixelRatio ),
+	canvasContextAttributes: { antialias: cfg.antialias, powerPreference: 'high-performance' },
+	attributionControl: { compact: true, customAttribution: PLATEAU_CREDIT },
+	// 取得したスタイルを、建物を重ねる前提に書き換えてから使う（地図側の建物を外す、ラベルの言語と重ね順を直す）
+	transformStyle: ( previous, next ) => {
+
+		const adjusted = adjustStyle( next, { labels: cfg.labels } );
+		insertBefore = adjusted.insertBefore;
+		return adjusted.style;
+
+	},
+} );
+map.addControl( new NavigationControl( { visualizePitch: true } ), 'top-right' );
+
+const canvas = map.getCanvas();
+const requestRender = () => map.triggerRepaint(); // 描画は必要なときだけ（静止中は GPU を使わない）
+
+let userMoved = false;
+map.on( 'movestart', e => {
+
+	if ( e.originalEvent ) userMoved = true; // 利用者の操作による移動
+
+} );
+
+map.on( 'style.load', () => {
+
+	styleReady = true;
+	if ( ! map.getLayer( BUILDINGS_LAYER_ID ) ) map.addLayer( buildingsLayer, insertBefore && map.getLayer( insertBefore ) ? insertBefore : undefined );
+
+} );
+
+map.on( 'error', e => {
+
+	// スタイルを読み込めなかった場合（配信元に届かない、など）は、地図なしで建物だけを表示する
+	if ( ! styleReady && cfg.mapStyle !== 'none' ) {
+
+		styleReady = true;
+		state.notice = `地図スタイルを読み込めません（建物のみ表示）: ${ e.error?.message ?? e.error ?? '' }`;
+		insertBefore = null;
+		// transformStyle を引き継ぐと、読み込めなかったスタイルの完了を待ち続けてしまうので外す
+		map.setStyle( EMPTY_STYLE, { diff: false, transformStyle: undefined } );
+		return;
+
+	}
+
+	console.warn( e.error ?? e );
+
+} );
+
+// ---------------------------------------------------------------------------
+// 建物の描画（three.js）。地図と同じ WebGL コンテキストに描く
+// ---------------------------------------------------------------------------
+const renderer = new THREE.WebGLRenderer( { canvas, context: map.painter.context.gl } );
+renderer.autoClear = false; // 地図の描いた内容を消さない
+renderer.resetState();
+map.painter?.context?.setDirty?.(); // three.js の初期化が変えた GL の状態を、地図側に取り直させる
 
 const scene = new THREE.Scene();
-scene.fog = new THREE.Fog( BG, 5000, 18000 ); // 遠景タイルの切り替わりを目立たなくする
+scene.fog = new THREE.Fog( SKY_COLOR, 5000, 18000 ); // 遠景タイルの切り替わりを目立たなくする
 scene.add( new THREE.HemisphereLight( 0xffffff, 0x8a9099, 1.4 ) );
 const sun = new THREE.DirectionalLight( 0xffffff, 1.6 ); // 影は使わない（シャドウマップは重い）
 sun.position.set( - 0.6, 1, 0.4 );
 scene.add( sun );
 
-const VIEW_OFFSET = new THREE.Vector3( 0, 700, 1100 ); // 注視点から見たカメラの初期位置
-const camera = new THREE.PerspectiveCamera( 50, window.innerWidth / window.innerHeight, 2, 40000 );
-camera.position.copy( VIEW_OFFSET );
+// カメラは地図の視点から毎フレーム作る（syncCamera）。three.js 側では動かさない
+const camera = new THREE.PerspectiveCamera();
+camera.matrixAutoUpdate = false;
+camera.matrixWorldAutoUpdate = false;
 
-// 必要なときだけ描画する（静止中は GPU を使わない）
-let needsRender = true;
-const requestRender = () => {
-
-	needsRender = true;
-
-};
-
-let userMoved = false;
-const controls = new MapControls( camera, canvas );
-controls.enableDamping = true;
-controls.dampingFactor = 0.12;
-controls.zoomToCursor = true;
-controls.maxPolarAngle = Math.PI * 0.47; // 地面より下に回り込ませない
-controls.minDistance = 30;
-controls.maxDistance = 15000;
-controls.addEventListener( 'change', requestRender );
-controls.addEventListener( 'start', () => {
-
-	userMoved = true;
-
+// ---------------------------------------------------------------------------
+// 座標系
+// シーン座標（three.js）: 原点 = 起動時の地図の中心、X = 東、Y = 上、Z = 南、単位は m（実距離）。
+// 地図は Web メルカトルで、実距離あたりの伸びが緯度で変わり、東西と南北でもわずかに違う（地球が楕円体のため。東京で約 0.45%）。
+// 「シーン座標 → メルカトル座標」の変換は原点の緯度での値に固定し、緯度による差は区ごとの配置（placeSource）の倍率で吸収する
+// ---------------------------------------------------------------------------
+const WGS84_A = 6378137; // 長半径(m)
+const WGS84_E2 = 0.00669437999014; // 離心率の 2 乗
+const mercatorOf = ( lat, lon ) => ( {
+	x: ( lon + Math.PI ) / ( 2 * Math.PI ),
+	y: ( 1 - Math.log( Math.tan( Math.PI / 4 + lat / 2 ) ) / Math.PI ) / 2,
 } );
 
-// ---------------------------------------------------------------------------
-// 座標系: タイルは ECEF（地心直交座標）。全タイルセットを 1 つのグループに入れ、
-// 原点の緯度経度における接平面（X=東, Y=上, Z=南）へ変換する行列をそのグループに持たせる。
-// ---------------------------------------------------------------------------
-const geo = new THREE.Group();
-geo.matrixAutoUpdate = false;
-scene.add( geo );
+// 緯度 lat の地点で、実距離 1m がメルカトル座標でいくつに当たるか
+function mercatorScale( lat ) {
 
-let originSet = false;
-const Y_UP = new THREE.Matrix4().makeRotationX( - Math.PI / 2 ); // ENU(Z上) → three.js(Y上)
-
-function setOrigin( lat, lon ) {
-
-	WGS84_ELLIPSOID.getEastNorthUpFrame( lat, lon, 0, geo.matrix ); // ENU → ECEF
-	geo.matrix.invert().premultiply( Y_UP ); // ECEF → ENU → Y-up
-	geo.updateMatrixWorld( true ); // 次の tiles.update() が新しい変換で走査できるよう即時反映
-	originSet = true;
+	const w = Math.sqrt( 1 - WGS84_E2 * Math.sin( lat ) ** 2 );
+	const c = 2 * Math.PI * WGS84_A * Math.cos( lat );
+	return {
+		x: w / c, // 東へ 1m（東西方向の曲率半径 a/w から）
+		y: w ** 3 / ( c * ( 1 - WGS84_E2 ) ), // 南へ 1m（南北方向の曲率半径から）
+		z: 1 / c, // 上へ 1m（地図エンジンの高さの扱いに合わせる。x と y の間の値）
+	};
 
 }
 
-// 緯度経度(rad)・楕円体高(m) → シーン座標
-function toScene( lat, lon, height, target = new THREE.Vector3() ) {
+const origin = ( () => {
 
-	return WGS84_ELLIPSOID.getCartographicToPosition( lat, lon, height, target ).applyMatrix4( geo.matrix );
+	const center = map.getCenter();
+	const lat = center.lat * DEG;
+	const lon = center.lng * DEG;
+	const scale = mercatorScale( lat );
+	const m = mercatorOf( lat, lon );
+	return { lat, lon, mx: m.x, my: m.y, sx: scale.x, sy: scale.y, sz: scale.z };
+
+} )();
+
+// シーン座標 → メルカトル座標（x: 東, y: 南, z: 上）
+const worldToMercator = new THREE.Matrix4().set(
+	origin.sx, 0, 0, origin.mx,
+	0, 0, origin.sy, origin.my,
+	0, origin.sz, 0, 0,
+	0, 0, 0, 1,
+);
+
+function worldToLngLat( x, z ) {
+
+	const mx = origin.mx + x * origin.sx;
+	const my = origin.my + z * origin.sy;
+	return new LngLat( mx * 360 - 180, Math.atan( Math.sinh( Math.PI * ( 1 - 2 * my ) ) ) / DEG );
+
+}
+
+function lngLatToWorld( lngLat, target = new THREE.Vector3() ) {
+
+	const m = mercatorOf( lngLat.lat * DEG, lngLat.lng * DEG );
+	return target.set( ( m.x - origin.mx ) / origin.sx, 0, ( m.y - origin.my ) / origin.sy );
+
+}
+
+// 地図の視点から three.js のカメラを作る。
+// 地図が渡す行列（メルカトル座標 → クリップ座標）にシーン座標への変換を掛けたものを、カメラの位置・向きと投影行列に分解する。
+// 地図と同じ行列から作るので、建物は地図とずれず、奥行き（デプス）の値も地図側と一致する
+const _clip = new THREE.Matrix4();
+const _rows = new THREE.Matrix3();
+const _forward = new THREE.Vector3();
+const _right = new THREE.Vector3();
+const _upward = new THREE.Vector3();
+const _eye = new THREE.Vector3();
+
+function syncCamera( mainMatrix ) {
+
+	_clip.fromArray( mainMatrix ).multiply( worldToMercator ); // シーン座標 → クリップ座標
+	const e = _clip.elements; // 列優先。行 i は e[i], e[4+i], e[8+i], e[12+i]
+
+	// クリップ座標の w は「視線方向の距離 × 倍率」なので、w の行が視線の向きになる
+	_forward.set( e[ 3 ], e[ 7 ], e[ 11 ] );
+	const scale = _forward.length();
+	_forward.divideScalar( scale );
+	_right.set( e[ 0 ], e[ 4 ], e[ 8 ] ).addScaledVector( _forward, - ( e[ 0 ] * _forward.x + e[ 4 ] * _forward.y + e[ 8 ] * _forward.z ) ).normalize();
+	_upward.crossVectors( _right, _forward );
+
+	// カメラの位置: クリップ座標の x・y・w がすべて 0 になる点
+	_rows.set( e[ 0 ], e[ 4 ], e[ 8 ], e[ 1 ], e[ 5 ], e[ 9 ], e[ 3 ], e[ 7 ], e[ 11 ] ).invert();
+	_eye.set( - e[ 12 ], - e[ 13 ], - e[ 15 ] ).applyMatrix3( _rows );
+
+	camera.matrixWorld.makeBasis( _right, _upward, _forward.negate() ).setPosition( _eye );
+	camera.matrix.copy( camera.matrixWorld );
+	camera.matrix.decompose( camera.position, camera.quaternion, camera.scale );
+	camera.matrixWorldInverse.copy( camera.matrixWorld ).invert();
+	camera.projectionMatrix.multiplyMatrices( _clip, camera.matrixWorld ).multiplyScalar( 1 / scale ); // 残りが投影行列
+	camera.projectionMatrixInverse.copy( camera.projectionMatrix ).invert();
+
+	const p = camera.projectionMatrix.elements;
+	camera.fov = 2 * Math.atan( 1 / p[ 5 ] ) / DEG; // 縦の画角。テクスチャ解像度の計算に使う
+	camera.near = p[ 14 ] / ( p[ 10 ] - 1 );
+	camera.far = p[ 14 ] / ( p[ 10 ] + 1 );
 
 }
 
@@ -136,14 +261,13 @@ const LIBS = `${ import.meta.env.BASE_URL }libs/`;
 const dracoLoader = new DRACOLoader().setDecoderPath( `${ LIBS }draco/` );
 const ktx2Loader = new KTX2Loader().setTranscoderPath( `${ LIBS }basis/` ).detectSupport( renderer );
 
-const state = { lodColors: false, lastError: '', notice: '' };
 const lodVisible = [ 0, 0 ]; // 表示中タイルに含まれる建物数 [LOD1, LOD2]
 const counted = new WeakSet();
 
 // タイルキャッシュは全タイルセットで 1 つを共有する（ライブラリ既定のインスタンスを使う。
 // 自作の LRUCache を渡すと UnloadTilesPlugin が例外を出すため、既定のものの上限だけ変える）。
 // 上限はハードキャップで、溢れた分のタイルは読み込まれない（HUD の「拒否」が増える）。
-// 溢れたときの対処は下の「詳細度の自動調整」が行う。
+// 溢れたときの対処は下の「メモリ予算に合わせた自動調整」が行う。
 let lruCache = null;
 
 for ( const src of sources ) {
@@ -157,23 +281,25 @@ for ( const src of sources ) {
 
 	}
 
+	// lat/lon: タイルセットの中心（rad）。baseHeight: その区でいちばん低い地面の楕円体高（flat=0 のときの配置に使う）
+	Object.assign( src, { tiles, lat: null, lon: null, baseHeight: null, baseFromRoot: false } );
+
 	tiles.lruCache = lruCache;
 	tiles.errorTarget = cfg.errorTarget;
 	tiles.registerPlugin( new GLTFExtensionsPlugin( { dracoLoader, ktxLoader: ktx2Loader, autoDispose: false } ) );
-	tiles.registerPlugin( createPostProcessPlugin( tiles ) ); // マテリアル差し替えとテクスチャ解像度の調整
+	tiles.registerPlugin( createPostProcessPlugin( src ) ); // 接地・マテリアル差し替え・テクスチャ解像度の調整
 	tiles.registerPlugin( new UpdateOnChangePlugin() ); // カメラもタイルも変化がないフレームは走査を省略
-	const unload = new UnloadTilesPlugin( { delay: cfg.unloadDelay } ); // 非表示タイルを GPU から解放
-	tiles.registerPlugin( unload );
+	src.unload = new UnloadTilesPlugin( { delay: cfg.unloadDelay } ); // 非表示タイルを GPU から解放
+	tiles.registerPlugin( src.unload );
 	tiles.setCamera( camera );
-	tiles.setResolutionFromRenderer( camera, renderer );
-	geo.add( tiles.group );
-
-	Object.assign( src, { tiles, unload, lat: null, lon: null, radius: 0, groundH: null, ground: null } );
+	tiles.group.matrixAutoUpdate = false; // 配置は placeSource が行列で直接決める
+	scene.add( tiles.group );
 
 	tiles.addEventListener( 'load-root-tileset', () => onRootLoaded( src ) );
 	tiles.addEventListener( 'load-tileset', e => onTilesetLoaded( src, e.tileset ) );
 	tiles.addEventListener( 'load-model', e => onModelLoaded( e.scene, e.url ) );
 	tiles.addEventListener( 'tile-visibility-change', e => onVisibilityChange( e.scene, e.visible ) );
+	tiles.addEventListener( 'needs-update', requestRender ); // タイルの状態が変わったら地図ごと描き直す
 	tiles.addEventListener( 'dispose-model', e => {
 
 		onVisibilityChange( e.scene, false );
@@ -188,114 +314,132 @@ for ( const src of sources ) {
 
 }
 
-const _sphere = new THREE.Sphere();
+// 配置行列（ECEF = 地心直交座標 → シーン座標）を作る。
+// 緯度経度 (lat, lon) の地点で地球に接する平面（東・北・上）に直してから、地図上のその地点へ移す。
+// 倍率は、メルカトルの縮尺が緯度で変わる分（原点の緯度との比）。平面で近似するので、その地点から離れるほど地図とずれる
+// （3km で 0.5m 程度）。uniform は倍率を 3 軸で揃える指定（東西と南北の倍率の差は 100 万分の数程度）
+const Y_UP = new THREE.Matrix4().makeRotationX( - Math.PI / 2 ); // 東・北・上（Z 上）→ three.js（Y 上）
+const _place = new THREE.Matrix4();
+
+function placementMatrix( lat, lon, height, uniform, target ) {
+
+	WGS84_ELLIPSOID.getEastNorthUpFrame( lat, lon, height, target ); // 東北上 → ECEF
+	const scale = mercatorScale( lat );
+	const kx = scale.x / origin.sx, ky = scale.y / origin.sy, kz = scale.z / origin.sz;
+	const m = mercatorOf( lat, lon );
+	return target.invert()
+		.premultiply( Y_UP )
+		.premultiply( uniform ? _place.makeScale( kz, kz, kz ) : _place.makeScale( kx, kz, ky ) )
+		.premultiply( _place.makeTranslation( ( m.x - origin.mx ) / origin.sx, 0, ( m.y - origin.my ) / origin.sy ) );
+
+}
+
+// 高さの基準（地図の面に合わせる楕円体高）。flat のときは 0（建物は読み込み時に 1 棟ずつ地図の面まで下げる）。
+// flat=0 のときは、その区でいちばん低い地面の高さ
+const placementHeight = src => cfg.flat ? 0 : src.baseHeight ?? 0;
+
+// タイルセット全体を、その中心の配置行列でシーンに置く。タイルの取捨選択（視界・距離の判定）はこの配置で行われる。
+// 描画する建物は、これに加えてタイルごとに置き直す（alignTile）
+function placeSource( src ) {
+
+	if ( src.lat === null ) return;
+	placementMatrix( src.lat, src.lon, placementHeight( src ), true, src.tiles.group.matrix ); // ライブラリは 3 軸で違う倍率を想定していない
+	src.tiles.group.updateMatrixWorld( true ); // 次の tiles.update() が新しい配置で走査できるよう即時反映
+	requestRender();
+
+}
+
+// タイル 1 枚を、そのタイルの中心の配置行列で置き直す。
+// 区全体を 1 つの平面で置くだけだと、区の端で地図と 0.5〜1m ずれる（面積の大きい市区ではさらに大きい）。
+// タイル単位なら、ずれはタイルの大きさで決まり、数 mm に収まる
+const _exact = new THREE.Matrix4();
+const _groupInverse = new THREE.Matrix4();
 const _box = new THREE.Box3();
-const _boxMatrix = new THREE.Matrix4();
-const _corner = new THREE.Vector3();
+const _center = new THREE.Vector3();
+
+function alignTile( model, tile, src ) {
+
+	if ( src.lat === null ) return;
+
+	let lat, lon;
+	const region = tile.boundingVolume?.region; // [西, 南, 東, 北, 最低高さ, 最高高さ]
+	if ( region ) {
+
+		lon = ( region[ 0 ] + region[ 2 ] ) / 2;
+		lat = ( region[ 1 ] + region[ 3 ] ) / 2;
+
+	} else {
+
+		// 境界ボリュームが箱や球のタイルセット: モデルの中心（ECEF）から求める
+		model.updateMatrixWorld( true );
+		WGS84_ELLIPSOID.getPositionToCartographic( _box.setFromObject( model ).getCenter( _center ), _carto );
+		lat = _carto.lat;
+		lon = _carto.lon;
+
+	}
+
+	// この時点の model.matrix は「タイル内の座標 → タイルセットの座標（ECEF）」。モデルは tiles.group の子として描かれるので、
+	// 「group の配置を打ち消して、このタイルの配置を掛ける」行列にする
+	placementMatrix( lat, lon, placementHeight( src ), false, _exact );
+	model.matrix.premultiply( _exact ).premultiply( _groupInverse.copy( src.tiles.group.matrix ).invert() );
+	model.matrixAutoUpdate = false; // 位置・回転・倍率から作り直させない
+
+}
+
+const _sphere = new THREE.Sphere();
 const _carto = { lat: 0, lon: 0, height: 0 };
 
 function onRootLoaded( src ) {
 
-	// ルートの境界ボリューム（ECEF）から、このタイルセットの中心緯度経度と半径を得る
+	// ルートの境界ボリューム（ECEF）から、このタイルセットの中心の緯度経度を得る
 	if ( ! src.tiles.getBoundingSphere( _sphere ) ) return;
 	WGS84_ELLIPSOID.getPositionToCartographic( _sphere.center, _carto );
 	src.lat = _carto.lat;
 	src.lon = _carto.lon;
-	src.radius = _sphere.radius;
+	placeSource( src );
 
-	// region を持たないタイルセット（box / sphere）は、境界ボックスの最下点を地面の高さとみなす
-	if ( src.groundH === null && src.tiles.getOrientedBoundingBox( _box, _boxMatrix ) ) {
-
-		let min = Infinity;
-		for ( let i = 0; i < 8; i ++ ) {
-
-			_corner.set( i & 1 ? _box.max.x : _box.min.x, i & 2 ? _box.max.y : _box.min.y, i & 4 ? _box.max.z : _box.min.z );
-			min = Math.min( min, WGS84_ELLIPSOID.getPositionToCartographic( _corner.applyMatrix4( _boxMatrix ), _carto ).height );
-
-		}
-
-		src.groundH = min;
-		src.groundFromRoot = true;
-
-	}
-
-	// 最初に読めたタイルセットの中心を原点にする。以降のタイルセットは同じ座標系に並ぶ。
-	// 読み込みの順序は通信しだいなので、先頭のタイルセットが後から届いた場合は（操作前なら）そちらを原点に取り直す
-	if ( ! originSet || ( src === sources[ 0 ] && ! userMoved ) ) {
-
-		setOrigin( src.lat, src.lon );
-		focus( src );
-
-	}
-
-	sources.forEach( updateGround );
-	requestRender();
+	// 先頭のタイルセットが読めたら、そこへ視点を移す（URL で視点が指定されているとき、操作を始めた後は動かさない）
+	if ( src === sources[ 0 ] && ! startedWithHash && ! userMoved ) map.jumpTo( { center: [ src.lon / DEG, src.lat / DEG ] } );
 
 }
 
 function onTilesetLoaded( src, tileset ) {
 
-	// 高さは楕円体高で入っている。region の最低高さを簡易地面の高さに使う。
-	// 公式 API の複合 tileset.json はルートの高さがダミー値なので、参照先（外部タイルセット）の値を優先する
+	// flat=0 のときの高さの基準を決める。高さは楕円体高で入っているので、region の最低高さをその区の地面の高さに使う。
+	// 公式 API の複合 tileset.json はルートの高さがダミー値（-50〜500）なので、参照先（外部タイルセット）の値を優先する
 	const region = tileset?.root?.boundingVolume?.region;
-	if ( ! region ) return;
+	if ( cfg.flat || ! region ) return;
 
 	const isRoot = tileset === src.tiles.rootTileset;
-	const provisional = src.groundH === null || src.groundFromRoot;
 	if ( isRoot ) {
 
-		src.groundH = region[ 4 ];
-		src.groundFromRoot = true;
+		src.baseHeight = region[ 4 ];
+		src.baseFromRoot = true;
 
 	} else {
 
-		src.groundH = provisional ? region[ 4 ] : Math.min( src.groundH, region[ 4 ] );
-		src.groundFromRoot = false;
-		if ( provisional && ! userMoved && focused === src ) focus( src ); // 正しい地面高で注視点を取り直す
+		src.baseHeight = src.baseHeight === null || src.baseFromRoot ? region[ 4 ] : Math.min( src.baseHeight, region[ 4 ] );
+		src.baseFromRoot = false;
 
 	}
 
-	updateGround( src );
+	placeSource( src );
 
 }
-
-// 簡易地面: タイルセットごとの円盤。地形（起伏）は表現しないため、台地上の建物は浮いて見える
-const groundMaterial = new THREE.MeshLambertMaterial( {
-	color: 0xc9d1da, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
-} );
-const groundGeometry = new THREE.CircleGeometry( 1, 64 ).rotateX( - Math.PI / 2 );
-const _normal = new THREE.Vector3();
-
-function updateGround( src ) {
-
-	if ( ! cfg.ground || ! originSet || src.lat === null || src.groundH === null ) return;
-	if ( ! src.ground ) {
-
-		src.ground = new THREE.Mesh( groundGeometry, groundMaterial );
-		scene.add( src.ground );
-
-	}
-
-	toScene( src.lat, src.lon, src.groundH, src.ground.position );
-	WGS84_ELLIPSOID.getCartographicToNormal( src.lat, src.lon, _normal ).transformDirection( geo.matrix );
-	src.ground.quaternion.setFromUnitVectors( UP, _normal ); // その地点の鉛直に合わせる（地球の丸み分）
-	src.ground.scale.setScalar( src.radius * 1.05 );
-	requestRender();
-
-}
-
-let focused = null;
-const _offset = new THREE.Vector3();
 
 function focus( src ) {
 
-	if ( ! originSet || src.lat === null ) return;
-	focused = src;
-	_offset.subVectors( camera.position, controls.target );
-	toScene( src.lat, src.lon, src.groundH ?? 40, controls.target );
-	camera.position.addVectors( controls.target, _offset );
-	controls.update();
-	requestRender();
+	if ( src.lat === null ) return;
+	map.jumpTo( { center: [ src.lon / DEG, src.lat / DEG ] } ); // アニメーションなし（途中の景色のタイルを読み込ませない）
+
+}
+
+// 注視点（地図の中心）から東・上・南へ指定の距離(m)だけ離れた位置に視点を置く（試験・コンソール用）
+function lookFrom( east, height, south ) {
+
+	const target = map.getCenter();
+	const p = lngLatToWorld( target );
+	map.jumpTo( map.calculateCameraOptionsFromTo( worldToLngLat( p.x + east, p.z + south ), height, target, 0 ) );
 
 }
 
@@ -316,10 +460,11 @@ const TEX_HIDDEN_GRACE = 3000; // 子タイルに置き換えられてから縮�
 const TEX_MAX_UPGRADES = 2; // 同時に進める高解像度化の数
 const TEX_SCALE_MIN = 0.25; // メモリ不足のとき、解像度をここまで落としてから詳細度(err)を落とす
 const texStats = {
-	maxSeen: 0, shrinks: 0, upgrades: 0, failures: 0, pending: 0, resizing: 0, inWorker: 0,
+	maxSeen: 0, shrinks: 0, upgrades: 0, failures: 0, pending: 0, pendingBytes: 0, resizing: 0, inWorker: 0,
 	shownFull: 0, shownReduced: 0, nearest: null, // 表示中タイルの内訳（数値表示用）
 };
 const net = { bytes: 0, refetchBytes: 0 }; // 受信したタイルデータ量（展開後）と、高解像度化のために取り直した量
+const prep = { tiles: 0, vertices: 0, ms: 0 }; // 読み込み時の位置合わせ・接地にかかった時間（確認用。コンソールの viewer.prep）
 const _texSphere = new THREE.Sphere();
 
 // タイルが持つテクスチャを、画像（Source）ごとにまとめて返す（メッシュの出現順。順序は同じファイルを読み直しても変わらない）。
@@ -517,7 +662,7 @@ function textureCapSide() {
 
 	if ( cfg.texMax > 0 ) return cfg.texMax;
 	if ( cfg.texMax === 0 ) return Infinity;
-	return Math.sqrt( lruCache.maxBytesSize * TEX_CAP_SHARE / ( 4 * 4 / 3 ) ); // RGBA + ミップマップ
+	return Math.sqrt( budgetBytes() * TEX_CAP_SHARE / ( 4 * 4 / 3 ) ); // RGBA + ミップマップ
 
 }
 
@@ -573,11 +718,17 @@ async function setTextureFactor( src, tile, model, factor, sources = null ) {
 		const [ w0, h0 ] = info.sizes[ i ];
 		const width = Math.max( 1, Math.round( w0 * factor ) );
 		const height = Math.max( 1, Math.round( h0 * factor ) );
-		const source = sources ? sources[ i ] : textures[ 0 ].image;
+		const live = textures[ 0 ].image; // いま Texture が持っている画像
+		const source = sources ? sources[ i ] : live;
 		let next = source;
 		if ( source.width !== width || source.height !== height ) {
 
-			// 元の画像（source）はここで使えなくなる。縮小できず画像が失われた場合は 1×1 の画像で代用する
+			// 元の画像（source）は縮小に回した時点で使えなくなる（ワーカーへ渡る）。それが Texture の持つ画像そのものなら、
+			// 縮小が終わるまで 1×1 の仮の画像を持たせておく。GPU へ送り済みのテクスチャはそのまま描かれ続けるので見た目は変わらない。
+			// 仮の画像が使われるのは、その間に GPU へ送り直しが起きた場合（解放済みの非表示タイルが再び表示された、など）だけ
+			if ( source === live ) textures[ 0 ].image = getBlankImage();
+
+			// 縮小できず画像が失われた場合も、仮の画像で代用する
 			next = await resizeImage( source, width, height ).catch( () => null ) ?? getBlankImage();
 
 		}
@@ -589,8 +740,7 @@ async function setTextureFactor( src, tile, model, factor, sources = null ) {
 
 		}
 
-		const old = textures[ 0 ].image;
-		if ( next === old ) return;
+		if ( next === live ) return; // 寸法が同じで、差し替え不要
 
 		// 寸法が変わるので GPU 側のテクスチャを作り直させる（確保済みの領域へ別寸法の画像は書き込めない）。
 		// 同じ画像を共有する Texture は、同じフレーム内でまとめて破棄・差し替えする
@@ -598,7 +748,7 @@ async function setTextureFactor( src, tile, model, factor, sources = null ) {
 		textures[ 0 ].image = next; // 画像は Source が持つので、共有している全 Texture に反映される
 		for ( const texture of textures ) texture.needsUpdate = true;
 		if ( next === source ) adopted.add( source );
-		old?.close?.();
+		live?.close?.(); // 縮小に回した画像はすでに閉じられている（二重に閉じても害はない）
 
 	} ) );
 
@@ -615,11 +765,13 @@ async function setTextureFactor( src, tile, model, factor, sources = null ) {
 }
 
 // 解像度を上げる: タイルを取り直して元のテクスチャを得る（ブラウザの HTTP キャッシュが効けば再ダウンロードは起きない）
-async function upgradeTextures( src, tile, model, factor ) {
+// bytes: この高解像度化で増える見込みのメモリ量（終わるまで「使用予定」として数えておく）
+async function upgradeTextures( src, tile, model, factor, bytes = 0 ) {
 
 	const info = model.userData.tex;
 	info.busy = true;
 	texStats.pending ++;
+	texStats.pendingBytes += bytes;
 	let images = [];
 	let adopted = new Set();
 	try {
@@ -665,6 +817,7 @@ async function upgradeTextures( src, tile, model, factor ) {
 		for ( const image of images ) if ( ! adopted.has( image ) ) image.close?.();
 		info.busy = false;
 		texStats.pending --;
+		texStats.pendingBytes -= bytes;
 
 	}
 
@@ -747,26 +900,151 @@ function manageTextures( now ) {
 
 	}
 
-	// 解像度を上げるのは予算に余裕があるときだけ（上げた分はキャッシュ上限を超えて計上されうるため）。
-	// 空きがなくて上げられない状態が続くときは、自動調整が全体の係数を下げて遠くのタイルから空ける
-	const blocked = auto.usedBytes > 0.85 * lruCache.maxBytesSize;
-	auto.starved = blocked && ! auto.squeeze && upgrades.length > 0 ? auto.starved + 1 : 0;
-	if ( auto.squeeze || blocked ) return;
-	upgrades.sort( ( a, b ) => a.distance - b.distance ); // 近いタイルから
-	for ( const u of upgrades ) {
+	// 解像度を上げるのは、上げた後も予算に収まるときだけ（上げた分は、キャッシュ上限の検査を通らずに計上されるため）。
+	// 収まらずに上げられない状態が続くときは、自動調整が全体の係数を下げて遠くのタイルから空ける
+	let room = 0.95 * budgetBytes() - auto.usedBytes - texStats.pendingBytes;
+	let blocked = false;
+	if ( ! auto.squeeze ) {
 
-		if ( texStats.pending >= TEX_MAX_UPGRADES ) break;
-		upgradeTextures( u.src, u.tile, u.model, u.wanted );
+		upgrades.sort( ( a, b ) => a.distance - b.distance ); // 近いタイルから
+		for ( const u of upgrades ) {
+
+			if ( texStats.pending >= TEX_MAX_UPGRADES ) break;
+			const info = u.model.userData.tex;
+			const bytes = info.countedTexels * ( u.wanted ** 2 - info.factor ** 2 ) * 4 * 4 / 3; // 計上が増える量（RGBA + ミップマップ）
+			if ( bytes > room ) {
+
+				blocked = true; // 近いタイルを飛ばして、遠いタイルを先に上げることはしない
+				break;
+
+			}
+
+			room -= bytes;
+			upgradeTextures( u.src, u.tile, u.model, u.wanted, bytes );
+
+		}
 
 	}
 
+	auto.starved = blocked ? auto.starved + 1 : 0;
+
 }
 
-// タイル読み込み直後の後処理（ライブラリがメモリ使用量を計上する前に走る）
-function createPostProcessPlugin( tiles ) {
+// 建物を地図の面（高さ 0）に揃える。
+// 地図は平面なので、元の高さ（標高）のままだと建物が地図から浮く。建物ごと（バッチ ID ごと）に最下点を求め、その分だけ下げる
+const FLAT_MARGIN = 5; // 境界ボリュームの高さに足す余裕(m)
+const _toWorld = new THREE.Matrix4();
+const _linear = new THREE.Matrix3();
+const _up = new THREE.Vector3();
 
+// 頂点座標を、直接書き換えられる形（32bit 浮動小数の独立した配列）で返す。そうでなければ変換して差し替える
+function floatPositions( geometry ) {
+
+	const position = geometry.getAttribute( 'position' );
+	if ( position.isBufferAttribute && position.array instanceof Float32Array && ! position.normalized ) return position;
+
+	const converted = new THREE.BufferAttribute( new Float32Array( position.count * 3 ), 3 );
+	for ( let i = 0; i < position.count; i ++ ) converted.setXYZ( i, position.getX( i ), position.getY( i ), position.getZ( i ) );
+	geometry.setAttribute( 'position', converted );
+	return converted;
+
+}
+
+function flattenBuildings( model, tiles ) {
+
+	model.updateMatrixWorld( true ); // この時点の matrixWorld は「タイル内の座標 → タイルセットの座標（ECEF）」
+	const done = new Set(); // 複数のメッシュが同じ頂点データを共有することがある
+	model.traverse( o => {
+
+		if ( ! o.isMesh || ! o.geometry?.getAttribute( 'position' ) ) return;
+		const position = floatPositions( o.geometry );
+		if ( done.has( position ) ) return;
+		done.add( position );
+
+		const array = position.array;
+		const count = position.count;
+		prep.vertices += count;
+		const ids = o.geometry.getAttribute( '_batchid' ); // なければタイル全体を 1 棟として扱う
+		const idArray = ids?.isBufferAttribute && ! ids.normalized ? ids.array : null; // 通常の配列なら直接読む（頂点ごとの関数呼び出しを避ける）
+		const idStride = ids?.itemSize ?? 1;
+		const e = _toWorld.multiplyMatrices( tiles.group.matrix, o.matrixWorld ).elements; // タイル内の座標 → シーン座標
+
+		// 1. 建物ごとの最下点（シーン座標の高さ）。同じ建物の頂点は連続して並ぶので、切り替わりのときだけ表を引く
+		const lows = new Map();
+		let run = NaN, low = Infinity;
+		const flush = () => {
+
+			if ( low < ( lows.get( run ) ?? Infinity ) ) lows.set( run, low );
+
+		};
+
+		for ( let i = 0, j = 0; i < count; i ++, j += 3 ) {
+
+			const id = idArray ? idArray[ i * idStride ] : ids ? ids.getX( i ) : - 1;
+			if ( id !== run ) {
+
+				flush();
+				run = id;
+				low = Infinity;
+
+			}
+
+			const y = e[ 1 ] * array[ j ] + e[ 5 ] * array[ j + 1 ] + e[ 9 ] * array[ j + 2 ] + e[ 13 ];
+			if ( y < low ) low = y;
+
+		}
+
+		flush();
+
+		// 2. 最下点が高さ 0 に来るよう、建物ごとに下げる。_up は「シーンの上向きへ 1m」に相当するタイル内の座標での移動量
+		_up.set( 0, 1, 0 ).applyMatrix3( _linear.setFromMatrix4( _toWorld ).invert() );
+		let dx = 0, dy = 0, dz = 0;
+		run = NaN;
+		for ( let i = 0, j = 0; i < count; i ++, j += 3 ) {
+
+			const id = idArray ? idArray[ i * idStride ] : ids ? ids.getX( i ) : - 1;
+			if ( id !== run ) {
+
+				run = id;
+				const drop = lows.get( id );
+				dx = drop * _up.x;
+				dy = drop * _up.y;
+				dz = drop * _up.z;
+
+			}
+
+			array[ j ] -= dx;
+			array[ j + 1 ] -= dy;
+			array[ j + 2 ] -= dz;
+
+		}
+
+		position.needsUpdate = true;
+		o.geometry.boundingBox = null;
+		o.geometry.boundingSphere = null;
+
+	} );
+
+}
+
+// タイル読み込みの前後に挟む処理
+function createPostProcessPlugin( src ) {
+
+	const { tiles } = src;
 	return {
 		name: 'PLATEAU_POSTPROCESS',
+
+		// 建物を地図の面に揃えると、タイルの境界ボリューム（元の高さのまま）から建物が外れる。
+		// 視界の判定や距離の計算が狂わないよう、境界ボリュームも「高さ 0 から、元の高さの幅ぶん」に直しておく。
+		// （タイル内の建物は最下点を 0 に揃えるので、高さの幅が元の幅を超えることはない）
+		preprocessNode( tile ) {
+
+			const region = tile.boundingVolume?.region; // [西, 南, 東, 北, 最低高さ, 最高高さ]
+			if ( ! cfg.flat || ! region ) return;
+			region[ 5 ] = region[ 5 ] - region[ 4 ] + FLAT_MARGIN;
+			region[ 4 ] = 0;
+
+		},
 
 		// 受信量を数えるだけ。何も返さないので、解析そのものはライブラリ既定の処理が行う
 		parseTile( content ) {
@@ -775,7 +1053,14 @@ function createPostProcessPlugin( tiles ) {
 
 		},
 
+		// 読み込み直後の後処理（ライブラリがメモリ使用量を計上する前に走る）
 		async processTileModel( model, tile ) {
+
+			const t0 = performance.now();
+			alignTile( model, tile, src ); // 地図上の正しい位置へ
+			if ( cfg.flat ) flattenBuildings( model, tiles ); // 地図の面へ
+			prep.tiles ++;
+			prep.ms += performance.now() - t0;
 
 			// glTF 既定の MeshStandardMaterial(PBR) は画素あたりの計算が重い。
 			// 航空写真テクスチャの建物に PBR の効果は小さいので、計算の軽い Lambert に差し替える（?mat=standard で比較可）
@@ -813,6 +1098,8 @@ function createPostProcessPlugin( tiles ) {
 			const info = model.userData.tex = {
 				groups, sizes, factor: 1, busy: false, disposed: false, hiddenSince: performance.now(),
 				texels: sizes.reduce( ( total, [ w, h ] ) => total + w * h, 0 ),
+				// キャッシュの計上と同じ数え方の画素数（ライブラリは、同じ画像を共有する Texture も 1 枚ずつ数える）
+				countedTexels: sizes.reduce( ( total, [ w, h ], i ) => total + w * h * groups[ i ].length, 0 ),
 				texelSize: measureTexelSize( model, groups ), // 元の細かさ(m/テクセル)
 			};
 			for ( const [ w, h ] of sizes ) texStats.maxSeen = Math.max( texStats.maxSeen, w, h );
@@ -824,7 +1111,7 @@ function createPostProcessPlugin( tiles ) {
 			if ( factor < 1 ) {
 
 				texStats.shrinks ++;
-				await setTextureFactor( { tiles }, tile, model, factor );
+				await setTextureFactor( src, tile, model, factor );
 
 			}
 
@@ -936,43 +1223,53 @@ function toggleLodColors() {
 // ---------------------------------------------------------------------------
 // 計測: 注視点のまわりを 1 周しながら連続描画し、フレーム時間を集計する
 // ---------------------------------------------------------------------------
-const bench = { active: false, start: 0, duration: cfg.benchSeconds * 1000, dts: [], cpu: [], result: '' };
+const bench = { active: false, start: 0, bearing: 0, duration: cfg.benchSeconds * 1000, dts: [], cpu: [], result: '' };
 
 function startBenchmark() {
 
-	if ( bench.active || ! originSet ) return;
-	Object.assign( bench, { active: true, start: performance.now(), dts: [], cpu: [], result: '' } );
-	controls.enabled = false;
+	if ( bench.active ) return;
+	Object.assign( bench, { active: true, start: performance.now(), bearing: map.getBearing(), dts: [], cpu: [], result: '' } );
+	requestAnimationFrame( stepBenchmark );
 
 }
 
-function stepBenchmark( now, dt ) {
+function stepBenchmark( now ) {
 
-	if ( now - bench.start >= bench.duration ) {
+	const t = ( now - bench.start ) / bench.duration;
+	if ( t < 1 ) {
 
-		const dts = bench.dts.slice( 1 ).sort( ( a, b ) => b - a ); // 先頭フレームは除く
-		const mean = a => a.reduce( ( s, v ) => s + v, 0 ) / Math.max( a.length, 1 );
-		const worst = dts.slice( 0, Math.max( 1, Math.round( dts.length * 0.01 ) ) );
-		bench.result = `計測 ${ cfg.benchSeconds }s: 平均 ${ ( 1000 / mean( dts ) ).toFixed( 1 ) }fps / 1%low ${ ( 1000 / mean( worst ) ).toFixed( 1 ) }fps`
-			+ ` / 最大 ${ dts[ 0 ].toFixed( 0 ) }ms / JS ${ mean( bench.cpu ).toFixed( 1 ) }ms`;
-		console.log( bench.result );
-		bench.active = false;
-		controls.enabled = true;
-		controls.update();
+		map.setBearing( bench.bearing + 360 * t ); // 視点が変わるので、地図ごと描き直される
+		requestAnimationFrame( stepBenchmark );
 		return;
 
 	}
 
-	bench.dts.push( dt );
-	_offset.subVectors( camera.position, controls.target ).applyAxisAngle( UP, ( 2 * Math.PI * dt ) / bench.duration );
-	camera.position.addVectors( controls.target, _offset );
-	camera.lookAt( controls.target );
+	map.setBearing( bench.bearing );
+	const dts = bench.dts.slice( 1 ).sort( ( a, b ) => b - a ); // 先頭フレームは除く
+	const mean = a => a.reduce( ( s, v ) => s + v, 0 ) / Math.max( a.length, 1 );
+	const worst = dts.slice( 0, Math.max( 1, Math.round( dts.length * 0.01 ) ) );
+	bench.result = `計測 ${ cfg.benchSeconds }s: 平均 ${ ( 1000 / mean( dts ) ).toFixed( 1 ) }fps / 1%low ${ ( 1000 / mean( worst ) ).toFixed( 1 ) }fps`
+		+ ` / 最大 ${ ( dts[ 0 ] ?? 0 ).toFixed( 0 ) }ms / JS ${ mean( bench.cpu ).toFixed( 1 ) }ms`;
+	console.log( bench.result );
+	bench.active = false;
 
 }
 
 // ---------------------------------------------------------------------------
 // HUD
 // ---------------------------------------------------------------------------
+// 地図のラベル（地名・駅・道路名など）をまとめて出し入れする
+function toggleLabels() {
+
+	state.labels = ! state.labels;
+	for ( const layer of map.getStyle()?.layers ?? [] ) {
+
+		if ( layer.type === 'symbol' ) map.setLayoutProperty( layer.id, 'visibility', state.labels ? 'visible' : 'none' );
+
+	}
+
+}
+
 function addButton( label, onClick, isOn ) {
 
 	const button = document.createElement( 'button' );
@@ -1000,6 +1297,7 @@ if ( cfg.urls.length === 0 ) {
 
 }
 
+if ( cfg.mapStyle !== 'none' && cfg.labels ) addButton( 'ラベル', toggleLabels, () => state.labels );
 addButton( 'LOD色分け', toggleLodColors, () => state.lodColors );
 addButton( `計測(${ cfg.benchSeconds }秒)`, startBenchmark );
 addButton( '数値', () => {
@@ -1009,7 +1307,7 @@ addButton( '数値', () => {
 }, () => ! hudEl.hidden );
 
 const frameTimes = [];
-const info = { calls: 0, triangles: 0, js: 0 };
+const info = { calls: 0, triangles: 0, js: 0, mainMatrix: null };
 const fmt = n => Math.round( n ).toLocaleString( 'ja-JP' );
 const sum = fn => sources.reduce( ( s, src ) => s + fn( src ), 0 );
 
@@ -1088,8 +1386,16 @@ function adaptDetail( now ) {
 
 function adjustQuality( now, used, refused ) {
 
-	const budget = lruCache.maxBytesSize;
+	const budget = budgetBytes();
 	if ( auto.squeeze || texStats.resizing > 0 ) return; // 縮小の結果が出るまでは次の判断をしない
+
+	// 一時的に広げたキャッシュの上限（下の「これ以上落とせない」場合）は、予算に収まるようになったら戻す
+	if ( lruCache.maxBytesSize > budget && refused === 0 && used < 0.9 * budget ) {
+
+		lruCache.maxBytesSize = budget;
+		auto.changedAt = now;
+
+	}
 
 	// 視点が変われば必要なタイルも変わるので、「戻したら溢れた」という記録は捨てる
 	if ( ! _lastView.equals( camera.matrixWorld ) ) {
@@ -1123,9 +1429,17 @@ function adjustQuality( now, used, refused ) {
 			auto.errTrial = false;
 			setErrorScale( auto.errGood, now );
 
-		} else {
+		} else if ( auto.errScale < MAX_ERROR / cfg.errorTarget ) {
 
 			setErrorScale( auto.errScale * step, now );
+
+		} else {
+
+			// これ以上落とせない。細かいタイルが予算を埋めたまま、代わりになる粗いタイルが入れずにいる
+			// （ライブラリは、代わりのタイルを読み終えるまで、いまあるタイルを手放さない）。このままでは何も進まないので、
+			// 粗いタイルが入るまでキャッシュの上限を広げる。読み終えれば細かいタイルは解放され、上限は元に戻る
+			lruCache.maxBytesSize *= 1.25;
+			auto.changedAt = now;
 
 		}
 
@@ -1203,13 +1517,14 @@ function updateHud( now ) {
 		`タイル 表示${ fmt( sum( s => s.tiles.stats.visible ) ) } 読込済${ fmt( sum( s => s.tiles.stats.loaded ) ) }`
 			+ ` DL中${ fmt( sum( s => s.tiles.stats.downloading + s.tiles.stats.parsing ) ) } 拒否${ fmt( sum( s => s.tiles.stats.refused ) ) } 失敗${ fmt( sum( s => s.tiles.stats.failed ) ) }`,
 		`受信 ${ fmt( net.bytes / MB ) }MB${ net.refetchBytes ? `（ほかに再取得 ${ fmt( net.refetchBytes / MB ) }MB）` : '' }`,
-		`メモリ 表示分${ fmt( shownBytes / MB ) } / 使用中${ fmt( auto.usedBytes / MB ) }(うちテクスチャ${ fmt( auto.texBytes / MB ) }) / cache${ fmt( lruCache.cachedBytes / MB ) } / 予算${ fmt( lruCache.maxBytesSize / MB ) }MB${ lruCache.isFull() ? ' 満杯' : '' }`,
+		`メモリ 表示分${ fmt( shownBytes / MB ) } / 使用中${ fmt( auto.usedBytes / MB ) }(うちテクスチャ${ fmt( auto.texBytes / MB ) }) / cache${ fmt( lruCache.cachedBytes / MB ) } / 予算${ fmt( budgetBytes() / MB ) }MB`
+			+ ( lruCache.maxBytesSize > budgetBytes() ? `（不足。一時的に ${ fmt( lruCache.maxBytesSize / MB ) }MB まで使用）` : '' ) + ( lruCache.isFull() ? ' 満杯' : '' ),
 		`建物(表示中) LOD2 ${ fmt( lodVisible[ 1 ] ) } / LOD1 ${ fmt( lodVisible[ 0 ] ) }  geo ${ fmt( mem.geometries ) } tex ${ fmt( mem.textures ) }`,
 		`テクスチャ 表示中: 原寸${ fmt( texStats.shownFull ) } / 縮小${ fmt( texStats.shownReduced ) }${ nearestText() }`,
 		`テクスチャ処理 元の最大${ texStats.maxSeen }px  縮小${ fmt( texStats.shrinks ) }回  高解像度化${ fmt( texStats.upgrades ) }回`
 			+ ( texStats.pending || texStats.failures ? `(処理中${ texStats.pending } 失敗${ texStats.failures })` : '' )
 			+ ( auto.texScale < 1 ? `  解像度×${ auto.texScale.toFixed( 2 ) }(自動)` : '' ),
-		`err ${ err }  dpr ${ renderer.getPixelRatio() }  mat ${ cfg.lambert ? 'lambert' : 'standard' }`,
+		`err ${ err }  dpr ${ map.getPixelRatio() }  mat ${ cfg.lambert ? 'lambert' : 'standard' }`,
 	];
 	if ( bench.active ) lines.push( `計測中… ${ ( ( now - bench.start ) / 1000 ).toFixed( 1 ) }/${ cfg.benchSeconds }s` );
 	if ( bench.result ) lines.push( bench.result );
@@ -1220,46 +1535,65 @@ function updateHud( now ) {
 }
 
 // ---------------------------------------------------------------------------
-// ループ
+// 建物レイヤー: 地図が 1 フレーム描くたびに、地図から呼ばれる
 // ---------------------------------------------------------------------------
-let last = performance.now();
-let tickAt = 0;
+let lastFrameAt = 0;
+let resolutionKey = '';
 
-function frame( now ) {
+const buildingsLayer = {
+	id: BUILDINGS_LAYER_ID,
+	type: 'custom',
+	renderingMode: '3d', // 地図とデプスバッファを共有する
 
-	requestAnimationFrame( frame );
-	const dt = now - last;
-	last = now;
+	render( gl, args ) {
 
-	if ( bench.active ) stepBenchmark( now, dt ); else controls.update();
+		const t0 = performance.now();
+		syncCamera( args.defaultProjectionData.mainMatrix );
 
-	// タイルの取捨選択。UpdateOnChangePlugin により、変化がなければ内部で即リターンする
-	camera.updateMatrixWorld();
-	const t0 = performance.now();
-	for ( const src of sources ) src.tiles.update();
+		// 許容誤差(err)は描画解像度の画素で測る
+		const key = `${ canvas.width }x${ canvas.height }`;
+		if ( key !== resolutionKey ) {
 
-	if ( needsRender || bench.active ) {
+			resolutionKey = key;
+			for ( const src of sources ) src.tiles.setResolution( camera, canvas.width, canvas.height );
 
-		needsRender = false;
+		}
+
+		// タイルの取捨選択。UpdateOnChangePlugin により、変化がなければ内部で即リターンする
+		for ( const src of sources ) src.tiles.update();
+
+		renderer.resetState(); // 地図が変えた GL の状態を three.js 側に取り直させる
+		renderer.setViewport( 0, 0, canvas.width, canvas.height );
 		renderer.render( scene, camera );
+		renderer.resetState();
+		gl.pixelStorei( gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.BROWSER_DEFAULT_WEBGL ); // 地図側が管理していない設定を既定値へ戻す
+
+		info.mainMatrix = args.defaultProjectionData.mainMatrix; // 確認用（コンソール・試験から参照する）
 		info.js = performance.now() - t0;
 		info.calls = renderer.info.render.calls;
 		info.triangles = renderer.info.render.triangles;
-		frameTimes.push( now );
-		if ( bench.active ) bench.cpu.push( info.js );
+		frameTimes.push( t0 );
+		if ( bench.active ) {
 
-	}
+			bench.dts.push( t0 - lastFrameAt );
+			bench.cpu.push( info.js );
 
-	if ( now - tickAt > 500 ) {
+		}
 
-		tickAt = now;
-		adaptDetail( now );
-		manageTextures( now );
-		updateHud( now );
+		lastFrameAt = t0;
 
-	}
+	},
+};
 
-}
+// 0.5 秒ごとの処理（描画とは独立）
+setInterval( () => {
+
+	const now = performance.now();
+	adaptDetail( now );
+	manageTextures( now );
+	updateHud( now );
+
+}, 500 );
 
 // GPU メモリが足りなくなると、ブラウザが WebGL コンテキストを破棄することがある（画面が真っ白になる）
 canvas.addEventListener( 'webglcontextlost', () => {
@@ -1268,17 +1602,8 @@ canvas.addEventListener( 'webglcontextlost', () => {
 
 } );
 
-window.addEventListener( 'resize', () => {
-
-	camera.aspect = window.innerWidth / window.innerHeight;
-	camera.updateProjectionMatrix();
-	renderer.setSize( window.innerWidth, window.innerHeight );
-	for ( const src of sources ) src.tiles.setResolutionFromRenderer( camera, renderer );
-	requestRender();
-
-} );
-
 // コンソールからの調整・確認用
-window.viewer = { cfg, sources, scene, camera, controls, renderer, lruCache, auto, texStats, net, dracoLoader, ktx2Loader, focus, toggleLodColors, startBenchmark, estimateBytes: MemoryUtils.estimateBytesUsed };
-
-requestAnimationFrame( frame );
+window.viewer = {
+	cfg, map, sources, scene, camera, renderer, lruCache, auto, texStats, net, prep, info, dracoLoader, ktx2Loader,
+	focus, lookFrom, worldToLngLat, lngLatToWorld, flattenBuildings, toggleLabels, toggleLodColors, startBenchmark, estimateBytes: MemoryUtils.estimateBytesUsed,
+};
