@@ -47,6 +47,7 @@ const cfg = {
 	lambert: q.get( 'mat' ) !== 'standard', // PBR マテリアルを軽い Lambert に差し替える
 	antialias: q.has( 'aa' ) ? q.get( 'aa' ) !== '0' : ! coarse,
 	benchSeconds: num( 'bench', 10 ),
+	panel: q.get( 'panel' ) === '1', // 情報パネル（数値表示と操作ボタン）を開いた状態で始める。既定は閉じた状態
 };
 
 const WARD_NAMES = { 13101: '千代田区', 13116: '豊島区' };
@@ -63,6 +64,8 @@ const MB = 1024 * 1024;
 // 最も粗いタイルすら入らないときだけ、自動調整が一時的にキャッシュの上限を広げる（adjustQuality）
 const budgetBytes = () => cfg.cacheMB * MB;
 const DEG = Math.PI / 180;
+const panelEl = document.getElementById( 'panel' ); // 情報パネル（数値表示 + 操作ボタン）
+const toggleEl = document.getElementById( 'toggle' ); // パネルを出し入れするボタン
 const hudEl = document.getElementById( 'hud' );
 const barEl = document.getElementById( 'bar' );
 const state = { lodColors: false, labels: true, lastError: '', notice: '' };
@@ -1258,6 +1261,31 @@ function stepBenchmark( now ) {
 // ---------------------------------------------------------------------------
 // HUD
 // ---------------------------------------------------------------------------
+// 情報パネルの出し入れ。閉じている間も数値は更新し続ける（開いた時点で最新の値が出る。更新の負荷はごく小さい）。
+// 閉じている間にエラーや注意が出たら、ボタンに「!」を付けて知らせる。開いて一度見たものには付けない
+let seenAlert = '';
+const currentAlert = () => state.lastError || state.notice ? `${ state.lastError }\n${ state.notice }` : '';
+
+function updateAlert() {
+
+	const alert = currentAlert();
+	if ( ! panelEl.hidden ) seenAlert = alert;
+	toggleEl.classList.toggle( 'alert', panelEl.hidden && alert !== '' && alert !== seenAlert );
+
+}
+
+function setPanelOpen( open ) {
+
+	panelEl.hidden = ! open;
+	toggleEl.classList.toggle( 'on', open );
+	toggleEl.setAttribute( 'aria-expanded', String( open ) );
+	updateAlert();
+
+}
+
+toggleEl.addEventListener( 'click', () => setPanelOpen( panelEl.hidden ) );
+setPanelOpen( cfg.panel );
+
 // 地図のラベル（地名・駅・道路名など）をまとめて出し入れする
 function toggleLabels() {
 
@@ -1532,6 +1560,8 @@ function updateHud( now ) {
 	if ( state.notice ) lines.push( state.notice );
 	hudEl.textContent = lines.join( '\n' );
 
+	updateAlert();
+
 }
 
 // ---------------------------------------------------------------------------
@@ -1605,5 +1635,5 @@ canvas.addEventListener( 'webglcontextlost', () => {
 // コンソールからの調整・確認用
 window.viewer = {
 	cfg, map, sources, scene, camera, renderer, lruCache, auto, texStats, net, prep, info, dracoLoader, ktx2Loader,
-	focus, lookFrom, worldToLngLat, lngLatToWorld, flattenBuildings, toggleLabels, toggleLodColors, startBenchmark, estimateBytes: MemoryUtils.estimateBytesUsed,
+	focus, lookFrom, worldToLngLat, lngLatToWorld, flattenBuildings, setPanelOpen, toggleLabels, toggleLodColors, startBenchmark, estimateBytes: MemoryUtils.estimateBytesUsed,
 };

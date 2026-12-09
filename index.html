@@ -9,23 +9,36 @@
 	html, body { margin: 0; height: 100%; overflow: hidden; background: #dfe6ee; }
 	body { font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 	#map { position: fixed; inset: 0; touch-action: none; }
-	#panel {
-		position: fixed; left: 8px; top: 8px; z-index: 3; max-width: calc(100vw - 64px); box-sizing: border-box;
-		color: #e9eef5; background: rgba(18, 24, 33, .8); border-radius: 6px; padding: 8px 10px;
+	/* 左上: 「情報」ボタンと、それで出し入れする情報パネル（数値表示と操作ボタン）。パネルの初期状態は非表示 */
+	#ui {
+		position: fixed; left: 8px; top: 8px; z-index: 3; max-width: calc(100vw - 64px);
+		display: flex; flex-direction: column; align-items: flex-start; gap: 6px;
+		pointer-events: none; /* 何もない部分は地図の操作を通す */
 	}
-	#hud { margin: 0 0 8px; white-space: pre-wrap; font: inherit; }
-	#hud[hidden] { display: none; }
-	#bar { display: flex; flex-wrap: wrap; gap: 6px; }
-	#bar button {
-		font: inherit; color: inherit; background: #2c3a4d; border: 1px solid #47586f;
+	#ui > * { pointer-events: auto; }
+	#toggle, #bar button {
+		font: inherit; color: #e9eef5; background: #2c3a4d; border: 1px solid #47586f;
 		border-radius: 4px; padding: 6px 10px; cursor: pointer;
 	}
-	#bar button.on { background: #c8641e; border-color: #e08a4a; }
+	#toggle { background: rgba(18, 24, 33, .8); }
+	#toggle.on, #bar button.on { background: #c8641e; border-color: #e08a4a; }
+	#toggle.alert::after { content: ' !'; color: #ffb37a; font-weight: bold; } /* 閉じている間にエラーや注意が出た */
+	@media (pointer: coarse) { #toggle { min-width: 48px; min-height: 40px; } } /* タッチ端末では押しやすい大きさに */
+	#panel {
+		max-width: 100%; box-sizing: border-box;
+		color: #e9eef5; background: rgba(18, 24, 33, .8); border-radius: 6px; padding: 8px 10px;
+	}
+	#panel[hidden], #hud[hidden] { display: none; }
+	#hud { margin: 0 0 8px; white-space: pre-wrap; font: inherit; }
+	#bar { display: flex; flex-wrap: wrap; gap: 6px; }
 </style>
 </head>
 <body>
 <div id="map"></div>
-<div id="panel"><pre id="hud">loading…</pre><div id="bar"></div></div>
+<div id="ui">
+	<button id="toggle" type="button" aria-controls="panel" aria-expanded="false">情報</button>
+	<div id="panel" hidden><pre id="hud">loading…</pre><div id="bar"></div></div>
+</div>
 <script type="module" src="/src/main.js"></script>
 </body>
 </html>
