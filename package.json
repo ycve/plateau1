@@ -1,0 +1,20 @@
+{
+  "name": "plateau-lod2-viewer",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "PLATEAU LOD2 建築物モデルの最小ビューア（three.js + 3d-tiles-renderer）",
+  "scripts": {
+    "dev": "vite",
+    "dev:lan": "vite --host",
+    "build": "vite build",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "3d-tiles-renderer": "0.5.4",
+    "three": "0.187.0"
+  },
+  "devDependencies": {
+    "vite": "6.4.6"
+  }
+}
