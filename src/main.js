@@ -34,6 +34,7 @@ const cfg = {
 	texture: q.get( 'tex' ) !== '0', // 0 でテクスチャなし版（notexture）
 	mapStyle: q.get( 'mapstyle' ) ?? 'https://tiles.openfreemap.org/styles/liberty', // 地図のスタイル（MapLibre 用の JSON の URL）。none で地図なし
 	labels: q.get( 'labels' ) !== '0', // 0 で地図のラベルを出さない
+	labelPitch: num( 'labelpitch', 70 ), // 傾きがこの角度（度）以上のとき、地名・駅・施設のラベルを建物の奥に描く（建物に隠れる）
 	flat: q.get( 'flat' ) !== '0', // 建物を地図の面に揃える（地形の起伏を無視する）。0 で元の高さのまま
 	errorTarget: num( 'err', coarse ? 24 : 16 ), // 画面上の許容誤差(px)。大きいほど粗く・軽い
 	autoDetail: q.get( 'auto' ) !== '0', // メモリ予算に収まらないとき、テクスチャ解像度→詳細度(err)の順に自動で落とす
@@ -113,9 +114,37 @@ map.on( 'movestart', e => {
 map.on( 'style.load', () => {
 
 	styleReady = true;
-	if ( ! map.getLayer( BUILDINGS_LAYER_ID ) ) map.addLayer( buildingsLayer, insertBefore && map.getLayer( insertBefore ) ? insertBefore : undefined );
+	if ( ! map.getLayer( BUILDINGS_LAYER_ID ) ) {
+
+		map.addLayer( buildingsLayer, insertBefore && map.getLayer( insertBefore ) ? insertBefore : undefined );
+		labelsBehind = false;
+
+	}
+
+	updateLabelOrder();
 
 } );
+
+// 地名・駅・施設のラベルと建物の重なり方を、視線の角度で切り替える。
+//   上から見下ろすとき: ラベルを建物の手前に描く（建物の中にある店や駅の名前も、建物に重ねて読める）
+//   浅い角度で横から眺めるとき（傾きが labelPitch 以上）: ラベルを建物の奥に描く（建物に隠れる。地面が見えている場所のラベルだけ残る）
+// 地図エンジンのラベルは奥行きの判定を持たないので、建物レイヤーの重ね順を入れ替えて実現する
+// （1 つのラベルの一部だけが建物に隠れることがある）
+let labelsBehind = false; // いま、点のラベルを建物の奥に描いているか
+const LABEL_PITCH_MARGIN = 4; // 手前に戻すのは、境目よりこの角度（度）だけ起こしてから。境目で行き来させない
+
+function updateLabelOrder() {
+
+	if ( ! insertBefore || ! map.getLayer( BUILDINGS_LAYER_ID ) || ! map.getLayer( insertBefore ) ) return;
+	const behind = map.getPitch() >= cfg.labelPitch - ( labelsBehind ? LABEL_PITCH_MARGIN : 0 );
+	if ( behind === labelsBehind ) return;
+
+	labelsBehind = behind;
+	map.moveLayer( BUILDINGS_LAYER_ID, behind ? undefined : insertBefore ); // undefined = いちばん上（最後に描く）
+
+}
+
+map.on( 'pitch', updateLabelOrder );
 
 map.on( 'error', e => {
 
@@ -307,6 +336,7 @@ for ( const src of sources ) {
 
 		onVisibilityChange( e.scene, false );
 		if ( e.scene.userData.tex ) e.scene.userData.tex.disposed = true;
+		forgetMarks( e.scene );
 
 	} );
 	tiles.addEventListener( 'load-error', e => {
@@ -1135,6 +1165,7 @@ function createPostProcessPlugin( src ) {
 // ---------------------------------------------------------------------------
 function onModelLoaded( model, url ) {
 
+	model.userData.url = url; // このタイルの配信元（建物選択の表示に使う）
 	if ( model.userData.tex ) model.userData.tex.url = url; // 解像度を上げるときに取り直す先
 
 	// b3dm のバッチテーブルにある `_lod`（建物ごとの LOD）を数えておく
@@ -1154,6 +1185,7 @@ function onModelLoaded( model, url ) {
 function onVisibilityChange( model, visible ) {
 
 	requestRender();
+	if ( visible && model ) markSelected( model ); // 選択中の建物が、別の細かさのタイルに切り替わっても強調を続ける
 	const tex = model?.userData.tex;
 	if ( tex ) tex.hiddenSince = visible ? Infinity : performance.now();
 	const c = model?.userData.lodCount;
@@ -1259,6 +1291,279 @@ function stepBenchmark( now ) {
 }
 
 // ---------------------------------------------------------------------------
+// 建物選択モード: 建物をタップ（クリック）すると、その建物の ID と属性を左下に出す。差し替える建物を指定するための確認用
+// ---------------------------------------------------------------------------
+const pickEl = document.getElementById( 'pick' );
+const pickIdEl = document.getElementById( 'pick-id' );
+const pickSubEl = document.getElementById( 'pick-sub' );
+const pickCopyEl = document.getElementById( 'pick-copy' );
+const PICK_HINT = `建物選択モード: 建物を${ coarse ? 'タップ' : 'クリック' }して選択`;
+
+// 建物 ID が入っているバッチテーブルの項目を探す。PLATEAU の配信データでは gml_id（CityGML の gml:id）。
+// 見つからなければ、それらしい名前（…id で終わる）の文字列の項目を使う
+function findIdKey( attributes ) {
+
+	if ( typeof attributes.gml_id === 'string' ) return 'gml_id';
+	return Object.keys( attributes ).find( key => /(^|[_:.])(gml[_:]?)?id$/i.test( key ) && typeof attributes[ key ] === 'string' && attributes[ key ] !== '' ) ?? null;
+
+}
+
+// active: モード中か / picked: 選んだ建物の情報（なければ null）/ marks: モデル（タイル）→ そのタイルに付けた強調表示のメッシュ
+const selection = { active: false, picked: null, marks: new Map() };
+const raycaster = new THREE.Raycaster();
+const highlightMaterial = new THREE.MeshBasicMaterial( {
+	color: 0xff8a1f, transparent: true, opacity: 0.6, depthWrite: false,
+	polygonOffset: true, polygonOffsetFactor: - 2, polygonOffsetUnits: - 2, // 元の面と同じ位置に重ねるので、少し手前に寄せる
+} );
+const _ndc = new THREE.Vector2();
+const _corner = new THREE.Vector3();
+const _extent = new THREE.Box3();
+
+// モデル（タイル 1 枚）の中の、バッチ番号 batchId の建物に強調表示を重ねる。extent を渡すと、その建物の範囲（シーン座標）を足し込む
+function markBuilding( model, batchId, extent = null ) {
+
+	const meshes = [];
+	const targets = [];
+	model.traverse( o => {
+
+		if ( o.isMesh && ! o.userData.highlight && o.geometry.getAttribute( '_batchid' ) ) targets.push( o );
+
+	} );
+
+	for ( const o of targets ) {
+
+		// この建物の三角形だけを抜き出して、別のメッシュにする（頂点は写しを持つ。元のタイルの後始末と切り離すため）
+		const position = o.geometry.getAttribute( 'position' );
+		const ids = o.geometry.getAttribute( '_batchid' );
+		const index = o.geometry.index;
+		const count = index ? index.count : position.count;
+		const points = [];
+		for ( let i = 0; i < count; i += 3 ) {
+
+			const a = index ? index.getX( i ) : i;
+			if ( ids.getX( a ) !== batchId ) continue;
+			for ( let k = 0; k < 3; k ++ ) {
+
+				const v = index ? index.getX( i + k ) : i + k;
+				points.push( position.getX( v ), position.getY( v ), position.getZ( v ) );
+
+			}
+
+		}
+
+		if ( points.length === 0 ) continue;
+		const geometry = new THREE.BufferGeometry();
+		geometry.setAttribute( 'position', new THREE.Float32BufferAttribute( points, 3 ) );
+		const mesh = new THREE.Mesh( geometry, highlightMaterial );
+		mesh.userData.highlight = true;
+		mesh.raycast = () => {}; // 選択の当たり判定には使わない
+		o.add( mesh );
+		mesh.updateMatrixWorld( true ); // タイルのグループは、子の位置を毎フレームは更新しない
+		meshes.push( mesh );
+
+		if ( extent ) {
+
+			for ( let i = 0; i < points.length; i += 3 ) extent.expandByPoint( _corner.set( points[ i ], points[ i + 1 ], points[ i + 2 ] ).applyMatrix4( o.matrixWorld ) );
+
+		}
+
+	}
+
+	return meshes;
+
+}
+
+// 選択中の建物がこのモデルにも入っていれば、強調表示を付ける（同じ建物が、細かさの違う複数のタイルに入っている）
+function markSelected( model ) {
+
+	const picked = selection.picked;
+	if ( ! picked || picked.id === null || selection.marks.has( model ) ) return;
+
+	const ids = model.batchTable?.getPropertyArray( picked.idKey );
+	const batchId = ids ? Array.prototype.indexOf.call( ids, picked.id ) : - 1;
+	selection.marks.set( model, batchId >= 0 ? markBuilding( model, batchId ) : [] ); // 入っていないことも覚えておく（探し直さない）
+
+}
+
+function forgetMarks( model ) {
+
+	for ( const mesh of selection.marks.get( model ) ?? [] ) {
+
+		mesh.removeFromParent();
+		mesh.geometry.dispose();
+
+	}
+
+	selection.marks.delete( model );
+
+}
+
+function clearSelection() {
+
+	for ( const model of [ ...selection.marks.keys() ] ) forgetMarks( model );
+	selection.picked = null;
+	showPicked();
+	requestRender();
+
+}
+
+// 画面上の位置（地図の左上からの CSS ピクセル）にある建物を選ぶ。建物がなければ選択を外す
+function pickBuilding( point ) {
+
+	_ndc.set( point.x / canvas.clientWidth * 2 - 1, 1 - point.y / canvas.clientHeight * 2 );
+	raycaster.setFromCamera( _ndc, camera );
+	const hits = [];
+	for ( const src of sources ) {
+
+		// 表示中のタイルだけを対象にする（グループの子 = 表示中のタイル）
+		for ( const model of src.tiles.group.children ) raycaster.intersectObject( model, true, hits );
+
+	}
+
+	hits.sort( ( a, b ) => a.distance - b.distance );
+	const hit = hits[ 0 ];
+	clearSelection();
+	if ( ! hit ) return null;
+
+	let model = hit.object;
+	while ( model.parent && ! model.parent.isTilesGroup ) model = model.parent;
+	const src = sources.find( s => s.tiles.group === model.parent );
+	const ids = hit.object.geometry.getAttribute( '_batchid' );
+	const batchId = ids ? ids.getX( hit.face.a ) : - 1;
+
+	let attributes = {};
+	try {
+
+		if ( batchId >= 0 && model.batchTable ) attributes = model.batchTable.getDataFromId( batchId );
+
+	} catch { /* バッチテーブルと頂点の番号が合わないデータ。属性なしで続ける */ }
+
+	const idKey = findIdKey( attributes );
+	const id = idKey ? attributes[ idKey ] : null;
+	_extent.makeEmpty();
+	selection.marks.set( model, batchId >= 0 ? markBuilding( model, batchId, _extent ) : [] );
+	if ( _extent.isEmpty() ) _extent.expandByPoint( hit.point );
+
+	const center = worldToLngLat( ( _extent.min.x + _extent.max.x ) / 2, ( _extent.min.z + _extent.max.z ) / 2 );
+	selection.picked = {
+		id, idKey, batchId, attributes,
+		source: src?.name ?? '', url: model.userData.url ?? '',
+		lat: center.lat, lng: center.lng,
+		height: _extent.max.y - _extent.min.y, width: _extent.max.x - _extent.min.x, depth: _extent.max.z - _extent.min.z, // m（東西 = width、南北 = depth）
+	};
+
+	// 同じ建物を含む、ほかの表示中のタイルにも付ける
+	for ( const s of sources ) for ( const other of s.tiles.group.children ) markSelected( other );
+
+	showPicked();
+	requestRender();
+	return selection.picked;
+
+}
+
+// 属性のうち、画面に出すもの（文字列か数値で、空でないもの）。名前・用途・高さ・階数らしい項目を先に
+function listAttributes( attributes ) {
+
+	const order = key => /name|名称/i.test( key ) ? 0 : /usage|用途|class|分類/i.test( key ) ? 1 : /height|高さ|storey|階/i.test( key ) ? 2 : 3;
+	return Object.entries( attributes )
+		.filter( ( [ key, value ] ) => key !== selection.picked?.idKey && ( typeof value === 'number' || ( typeof value === 'string' && value !== '' ) ) )
+		.sort( ( a, b ) => order( a[ 0 ] ) - order( b[ 0 ] ) );
+
+}
+
+const clip = ( value, length ) => {
+
+	const text = String( value );
+	return text.length > length ? text.slice( 0, length ) + '…' : text;
+
+};
+
+function showPicked() {
+
+	const p = selection.picked;
+	pickCopyEl.hidden = ! p;
+	if ( ! p ) {
+
+		pickIdEl.textContent = PICK_HINT;
+		pickSubEl.textContent = '';
+		return;
+
+	}
+
+	pickIdEl.textContent = p.id ?? `ID なし（タイル内の番号 ${ p.batchId }）`;
+	pickSubEl.textContent = [
+		`${ p.source }`, `高さ ${ p.height.toFixed( 1 ) }m`, `${ p.lat.toFixed( 5 ) }, ${ p.lng.toFixed( 5 ) }`,
+		...listAttributes( p.attributes ).slice( 0, 6 ).map( ( [ key, value ] ) => `${ key }: ${ clip( value, 28 ) }` ),
+	].join( ' ／ ' );
+
+}
+
+// コピーする内容: 建物を取り違えないための一式（ID・タイルの配信元・位置・大きさ・属性・このときの視点）
+function pickedText() {
+
+	const p = selection.picked;
+	if ( ! p ) return '';
+	return [
+		`建物ID: ${ p.id ?? `なし（タイル内の番号 ${ p.batchId }）` }`,
+		`タイルセット: ${ p.source } / ${ cfg.lod } ${ cfg.year }`,
+		`タイル: ${ p.url }`,
+		`中心: ${ p.lat.toFixed( 6 ) }, ${ p.lng.toFixed( 6 ) }`,
+		`大きさ: 高さ ${ p.height.toFixed( 1 ) }m / 東西 ${ p.width.toFixed( 1 ) }m / 南北 ${ p.depth.toFixed( 1 ) }m`,
+		`属性: ${ listAttributes( p.attributes ).map( ( [ key, value ] ) => `${ key }=${ clip( value, 300 ) }` ).join( '; ' ) || 'なし' }`,
+		`視点: ${ location.href }`,
+	].join( '\n' );
+
+}
+
+async function copyPicked() {
+
+	const text = pickedText();
+	let ok = false;
+	try {
+
+		await navigator.clipboard.writeText( text );
+		ok = true;
+
+	} catch {
+
+		// クリップボード API が使えない環境（http で開いた場合など）: 一時的な入力欄を選択してコピーする
+		const area = document.createElement( 'textarea' );
+		area.value = text;
+		area.style.cssText = 'position: fixed; left: 0; top: 0; opacity: 0;';
+		document.body.appendChild( area );
+		area.select();
+		try { ok = document.execCommand( 'copy' ); } catch { ok = false; }
+		area.remove();
+
+	}
+
+	pickCopyEl.textContent = ok ? 'コピーしました' : 'コピーできません';
+	setTimeout( () => { pickCopyEl.textContent = 'コピー'; }, 1500 );
+
+}
+
+let pickButton = null; // 情報パネルの「建物選択」ボタン（あとで作る）
+
+function setPickMode( active ) {
+
+	selection.active = active;
+	pickEl.hidden = ! active;
+	map.getContainer().classList.toggle( 'picking', active );
+	pickButton?.classList.toggle( 'on', active );
+	if ( active ) setPanelOpen( false ); // パネルが地図を覆っていると建物を押せないので、閉じる
+	clearSelection();
+
+}
+
+map.on( 'click', e => {
+
+	if ( selection.active ) pickBuilding( e.point );
+
+} );
+pickCopyEl.addEventListener( 'click', copyPicked );
+document.getElementById( 'pick-end' ).addEventListener( 'click', () => setPickMode( false ) );
+
+// ---------------------------------------------------------------------------
 // HUD
 // ---------------------------------------------------------------------------
 // 情報パネルの出し入れ。閉じている間も数値は更新し続ける（開いた時点で最新の値が出る。更新の負荷はごく小さい）。
@@ -1310,6 +1615,7 @@ function addButton( label, onClick, isOn ) {
 	} );
 	if ( isOn ) button.classList.toggle( 'on', isOn() );
 	barEl.appendChild( button );
+	return button;
 
 }
 
@@ -1326,6 +1632,7 @@ if ( cfg.urls.length === 0 ) {
 }
 
 if ( cfg.mapStyle !== 'none' && cfg.labels ) addButton( 'ラベル', toggleLabels, () => state.labels );
+pickButton = addButton( '建物選択', () => setPickMode( ! selection.active ), () => selection.active );
 addButton( 'LOD色分け', toggleLodColors, () => state.lodColors );
 addButton( `計測(${ cfg.benchSeconds }秒)`, startBenchmark );
 addButton( '数値', () => {
@@ -1635,5 +1942,6 @@ canvas.addEventListener( 'webglcontextlost', () => {
 // コンソールからの調整・確認用
 window.viewer = {
 	cfg, map, sources, scene, camera, renderer, lruCache, auto, texStats, net, prep, info, dracoLoader, ktx2Loader,
-	focus, lookFrom, worldToLngLat, lngLatToWorld, flattenBuildings, setPanelOpen, toggleLabels, toggleLodColors, startBenchmark, estimateBytes: MemoryUtils.estimateBytesUsed,
+	focus, lookFrom, worldToLngLat, lngLatToWorld, flattenBuildings, setPanelOpen, setPickMode, pickBuilding, pickedText, selection,
+	toggleLabels, toggleLodColors, startBenchmark, estimateBytes: MemoryUtils.estimateBytesUsed,
 };

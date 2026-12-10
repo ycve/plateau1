@@ -16,7 +16,7 @@
 		pointer-events: none; /* 何もない部分は地図の操作を通す */
 	}
 	#ui > * { pointer-events: auto; }
-	#toggle, #bar button {
+	#toggle, #bar button, #pick button {
 		font: inherit; color: #e9eef5; background: #2c3a4d; border: 1px solid #47586f;
 		border-radius: 4px; padding: 6px 10px; cursor: pointer;
 	}
@@ -31,6 +31,17 @@
 	#panel[hidden], #hud[hidden] { display: none; }
 	#hud { margin: 0 0 8px; white-space: pre-wrap; font: inherit; }
 	#bar { display: flex; flex-wrap: wrap; gap: 6px; }
+	/* 左下: 建物選択モードの表示（選んだ建物の ID と属性）。モード中だけ出る */
+	#pick {
+		position: fixed; left: 8px; bottom: 48px; z-index: 3; max-width: min(560px, calc(100vw - 16px)); box-sizing: border-box;
+		color: #e9eef5; background: rgba(18, 24, 33, .88); border-radius: 6px; padding: 8px 10px;
+		display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px;
+	}
+	#pick[hidden], #pick [hidden] { display: none; }
+	#pick-id { flex: 1 1 200px; font-weight: bold; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
+	#pick-sub { flex: 1 1 100%; order: 3; color: #b9c4d2; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
+	#pick-sub:empty { display: none; }
+	#map.picking .maplibregl-canvas-container { cursor: crosshair; }
 </style>
 </head>
 <body>
@@ -38,6 +49,12 @@
 <div id="ui">
 	<button id="toggle" type="button" aria-controls="panel" aria-expanded="false">情報</button>
 	<div id="panel" hidden><pre id="hud">loading…</pre><div id="bar"></div></div>
+</div>
+<div id="pick" hidden>
+	<span id="pick-id"></span>
+	<button id="pick-copy" type="button" hidden>コピー</button>
+	<button id="pick-end" type="button">終了</button>
+	<div id="pick-sub"></div>
 </div>
 <script type="module" src="/src/main.js"></script>
 </body>
